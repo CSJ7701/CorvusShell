@@ -69,6 +69,8 @@ Corvus uses a custom module loader backed by ~importlib.util~ to dynamically loa
   - ~register_wing(wing_instance)~: Adds a Wing to the internal registry and exposes its DBus actions.
   - ~get_pinion(name)~: Safe accessor for Feathers/Wings to connect to background Pinion services.
   - ~reload_config()~: Clears component registries, purges user module specs, re-reads configuration files, and rebuilds UI surfaces.
+- *Config*:
+  - Currently not planning a central config. Wings/Feathers/Pinions should all be configured via their python source. Since the daemon handles loading based on module imports (rather then user defined paths in a config), i see no real need for a main config file.
 
 ** Wing (Surface Container)
 - *Role*: Encapsulates a ~Gtk.Window~ configured as a Wayland layer-shell surface. Controls positioning, dimensions, keyboard interactivity, and child layout.
@@ -109,3 +111,5 @@ Corvus uses a custom module loader backed by ~importlib.util~ to dynamically loa
   - ~connect_signal(signal_name, callback)~: Allows Feathers or Wings to subscribe to data updates.
 
 
+
+* Development Notes

@@ -8,3 +8,7 @@ dependencies = [
     "click>=8.4.2",
     "ninja>=1.13.0",
 ]
+
+[project.scripts]
+corvus = "corvus.app:main"
+corvis = "corvus.cli:main"
