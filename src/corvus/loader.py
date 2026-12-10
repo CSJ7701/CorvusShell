@@ -1,8 +1,12 @@
+# import importlib.sys
 import importlib.util
 import inspect
+import sys
+from types import ModuleType
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Type
 from corvus.logger import get_logger
+from gi.repository import Gdk
 
 if TYPE_CHECKING:
     from corvus.app import CorvusApp
@@ -21,6 +25,15 @@ class ComponentLoader:
         )
         self.loaded_modules: Dict[str, object] = {}
 
+    def _ensure_namespace_package(self, package_name: str, path: Path) -> ModuleType:
+        """Register a package with __path__ in sys.modules if not already present."""
+        pkg = sys.modules.get(package_name)
+        if pkg is None:
+            pkg = ModuleType(package_name)
+            pkg.__path__ = [str(path)]
+            sys.modules[package_name] = pkg
+        return pkg
+
     def load_all(self):
         """Sequential loading sequence. Match component dependency order:
 
@@ -30,9 +43,11 @@ class ComponentLoader:
         """
 
         self.logger.info(f"Loading components from {self.config_dir}...")
+        self._ensure_namespace_package("corvus_user", self.config_dir)
         self.register_themes()
         self.load_category("pinions")
-        self.load_category("feathers")
+        # No longer loading feathers to prevent double imports
+        # self.load_category("feathers")
         self.load_category("wings")
 
     def register_themes(self):
@@ -48,12 +63,63 @@ class ComponentLoader:
             self.app.registered_themes[theme_name] = filepath
             self.logger.info(f"Registered Theme: '{theme_name}' -> {filepath}")
 
+    def resolve_monitors(self, wing_spec) -> list[Gdk.Monitor]:
+        display = Gdk.Display.get_default()
+        if not display:
+            self.logger.warning("No default GdkDisplay found.")
+            return []
+
+        model = display.get_monitors()
+        all_monitors = [model.get_item(i) for i in range(model.get_n_items())]
+
+        criterion = getattr(wing_spec, "monitors", "all")
+        fallback = getattr(wing_spec, "monitor_fallback", "focused")
+
+        # All monitors
+        if criterion == "all":
+            return all_monitors
+
+        # Focused
+        if criterion == "focused":
+            primary = display.get_primary_monitor() or (all_monitors[0] if all_monitors else None)
+            return [primary] if primary else []
+
+        # Specific list - e.g. ["DP-1", "HDMI-1"]
+        if isinstance(criterion, list):
+            resolved = []
+            for name in criterion:
+                matched = None
+                for mon in all_monitors:
+                    connector = getattr(mon, "get_connector", lambda: None)()
+                    if connector == name or str(mon) == name:
+                        matched = mon
+                        break
+                if matched:
+                    resolved.append(matched)
+                else:
+                    self.logger.warning(f"Monitor '{name}' specified for wing did not resolve.")
+
+            if not resolved:
+                self.logger.warning(f"No monitors resolved from list {criterion}. Applying fallback: {fallback}")
+                if fallback == "raise":
+                    raise RuntimeError(f"Wing configuration failed: none of the specified monitors {criterion} resolved")
+
+                fallback_spec = type("FallbackSpec", (), {"monitors": fallback, "monitor_fallback": None})()
+                return self.resolve_monitors(fallback_spec)
+
+            return resolved
+        return all_monitors
+
     def load_category(self, category: str):
         """Scan directory for .py files and load them into corvus_user module space."""
         target_dir = self.config_dir / category
         if not target_dir.exists():
             self.logger.debug(f"Component directory {target_dir} does not exist. Skipping...")
             return
+
+        self._ensure_namespace_package("corvus-user", self.config_dir)
+        category_pkg_name = f"corvus_user.{category}"
+        self._ensure_namespace_package(category_pkg_name, target_dir)
 
         for filepath in sorted(target_dir.glob("*.py")):
             if filepath.name.startswith("_"):
@@ -71,12 +137,20 @@ class ComponentLoader:
                 raise(e)
 
     def _import_file(self, module_name: str, filepath: Path):
-        """Imports python file without modifying sys.path."""
+        """
+        Imports python file without modifying sys.path.
+        Registers imported modules in sys.modules to prevent double imports
+        """
+        if module_name in sys.modules:
+            return sys.modules[module_name]
+        
         spec = importlib.util.spec_from_file_location(module_name, filepath)
         if spec is None or spec.loader is None:
             raise ImportError(f"Could not create spec for {filepath}")
 
         module = importlib.util.module_from_spec(spec)
+        # Cache in sys.modules *before* executing (in case of circular import)
+        sys.modules[module_name] = module
         # Inject global daemon reference into user module scope
         module.__dict__["app"] = self.app
         self.logger.debug(f"Loading module: {module}")
@@ -102,16 +176,31 @@ class ComponentLoader:
                     self.logger.info(f"Registered Pinion: {pinion_name}")
             elif category == "wings":
                 if hasattr(obj, "is_wing") and obj.is_wing:
-                    instance = obj(self.app)
-                    instance.__filepath__ = str(filepath)
-                    wing_name = getattr(instance, "name", name.lower())
-                    self.app.wings[wing_name] = instance
+                    wing_name = getattr(obj, "name", name.lower())
+                    try:
+                        resolved_monitors = self.resolve_monitors(obj.config)
+                    except Exception as e:
+                        self.logger.error(f"Failed to resolved monitors for wing '{wing_name}': {e}")
+                        continue
+                    if not resolved_monitors:
+                        self.logger.warning(f"Wing '{wing_name}' resolved 0 monitors. Skipping instantiation.")
+                        return
 
-                    # Pre render unless configured for lazy loading
-                    if getattr(instance, "preload", True):
-                        if hasattr(instance, "ensure_built"):
-                            instance.ensure_built()
-                            
-                    self.logger.info(f"Registered Wing: {wing_name}")
+                    instances = []
+                    for monitor in resolved_monitors:
+                        instance = obj(self.app, monitor=monitor)
+                        instance.__filepath__ = str(filepath)
+                        instance.monitor = monitor
+
+                        # Pre render unless configured for lazy loading
+                        if getattr(instance, "preload", True):
+                            if hasattr(instance, "ensure_built"):
+                                instance.ensure_built()
+                        instances.append(instance)
+
+                    # If only one instance, store directly
+                    # If multiple, store all so actions can iterate
+                    self.app.wings[wing_name] = instances[0] if len(instances) == 1 else instances                            
+                    self.logger.info(f"Registered Wing: {wing_name} across {len(instances)} monitor(s)")
                 
     

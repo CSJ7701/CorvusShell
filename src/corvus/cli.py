@@ -50,6 +50,7 @@ def cli():
     """corvid - Command line interface & IPC controller for Corvus shell."""
     pass
 
+# TODO will need refactor for new wing structure
 @cli.command("list")
 def list_wings():
     """List all defined wings and their current visibility state."""
@@ -63,9 +64,20 @@ def list_wings():
 
     click.echo("Registered Wings:")
     for w in wings:
-        status = "[visible]" if w.get("visible") else "[hidden]"
+        monitor_count = w.get("monitor_count", 1)
+        visible_count = w.get("visible_count")
+
+        if monitor_count > 1 and visible_count is not None:
+            if visible_count == 0:
+                status = f"[hidden, {monitor_count} monitors]"
+            elif visible_count == monitor_count:
+                status = f"[visible ({visible_count}/{monitor_count})]"
+            else:
+                status = f"[partial ({visible_count}/{monitor_count})]"
+        else:
+            status = "[visible]" if w.get("visible") else "[hidden]"
         path_str = f" ({w['filepath']})" if w.get("filepath") != "Unknown" else ""
-        click.echo(f"• {w['name']:<15} {status:<10}{path_str}")
+        click.echo(f"• {w['name']:<15} {status:<22}{path_str}")
 
 @cli.command("reload")
 def reload_config():
@@ -78,13 +90,15 @@ def wing():
     """Manage and interact with specific Wings."""
     pass
 
+# TODO will need refactor for new wing structure
 @wing.command("show")
 @click.argument("name")
 def wing_show(name: str):
     """Show the specified wing."""
     click.echo(f"Showing wing '{name}'...")
     activate_action("wing-show", GLib.Variant("s", name))
-    
+
+# TODO will need refactor for new wing structure    
 @wing.command("hide")
 @click.argument("name")
 def wing_hide(name: str):
@@ -92,7 +106,7 @@ def wing_hide(name: str):
     click.echo(f"Hiding wing '{name}'...")
     activate_action("wing-hide", GLib.Variant("s", name))
 
-
+# TODO will need refactor for new wing structure
 @wing.command("toggle")
 @click.argument("name")
 def wing_toggle(name: str):
@@ -100,7 +114,7 @@ def wing_toggle(name: str):
     click.echo(f"Toggling wing '{name}'...")
     activate_action("wing-toggle", GLib.Variant("s", name))
 
-
+# TODO will need refactor for new wing structure
 @wing.command("info")
 @click.argument("name")
 def wing_info(name: str):
@@ -113,11 +127,21 @@ def wing_info(name: str):
         click.echo(f"Error: Wing '{name}' not found.", err=True)
         sys.exit(1)
 
+    monitors = data.get("monitors", "all")
+    if isinstance(monitors, list):
+        monitors_str = ", ".join(monitors) if monitors else "None"
+    else:
+        monitors_str = str(monitors)
+
     click.echo(f"Wing Info: {data.get('name')}")
     click.echo(f"  File Path: {data.get('filepath', 'Unknown')}")
     click.echo(f"  Preload:   {data.get('preload', True)}")
+    click.echo(f"  Autostart: {data.get('autostart', False)}")
     click.echo(f"  Layer:     {data.get('layer', 'top')}")
     click.echo(f"  Anchors:   {data.get('anchor', [])}")
+    click.echo(f"  Monitors:  {monitors_str}")
+    if "instance_count" in data:
+        click.echo(f"  Instances: {data.get('instance_count')}")
 
     feathers = data.get("feathers", [])
     click.echo(f"  Feathers:  {', '.join(feathers) if feathers else 'None'}")
@@ -134,7 +158,7 @@ def wing_info(name: str):
     else:
         click.echo("   None")
 
-
+# TODO may need refactor for new wing structure
 @wing.command("action")
 @click.argument("name")
 @click.argument("action_name")

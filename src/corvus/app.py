@@ -17,6 +17,16 @@ from corvus.logger import setup_logging, get_logger
 
 logger = get_logger("app")
 
+def _get_wing_filepath(wing) -> str:
+    """Safely resolve the source file path of a wing instace or class."""
+    explicit = getattr(wing, "__filepath__", None)
+    if explicit:
+        return str(explicit)
+    try:
+        return inspect.getfile(wing.__class__)
+    except (TypeError, OSError):
+        return "Unknown"
+
 class CorvusApp(Adw.Application):
     """Core Corvus Shell daemon process."""
 
@@ -36,6 +46,22 @@ class CorvusApp(Adw.Application):
         # Keeps daemon running in background without needing an active window
         self.hold()
 
+    def _get_wing_list(self, name: str) -> list:
+        """Normalize a registry entry into a list of Wing instances."""
+        entry = self.wings.get(name)
+        if not entry:
+            return []
+        return entry if isinstance(entry, list) else [entry]
+
+    def _for_each_wing_instance(self, name: str, callback) -> bool:
+        """Run callback on each Wing instance for `name`. Returns True if found."""
+        instances = self._get_wing_list(name)
+        if not instances:
+            return False
+        for wing in instances:
+            callback(wing)
+        return True
+
     def do_startup(self):
         """Runs once when application process initializes on DBus."""
         Adw.Application.do_startup(self)
@@ -51,19 +77,33 @@ class CorvusApp(Adw.Application):
     def do_activate(self):
         """Called on daemon activation."""
         logger.info("Corvus shell daemon active.")
-
-        for wing in self.wings.values():
-            logger.debug(f"Checking wing: {wing.name}")
-            if wing.preload:
-                logger.debug(f"Preloading wing: {wing.name}")
-                wing.ensure_built()
-            if wing.autostart:
-                logger.debug(f"Starting wing: {wing.name}")
-                wing.show_wing()
+        for name in list(self.wings.keys()):
+            for wing in self._get_wing_list(name):
+                wing_name = getattr(wing, "name", name)
+                logger.debug(f"Checking wing: {wing.name}")
+                if getattr(wing, "preload", True):
+                    logger.debug(f"Preloading wing: {wing.name}")
+                    if hasattr(wing, "ensure_built"):
+                        wing.ensure_built()
+                if getattr(wing, "autostart", True):
+                    logger.debug(f"Starting wing: {wing.name}")
+                    if hasattr(wing, "show_wing"):
+                        wing.show_wing()
 
     def reload_config(self):
         """Clear existing storage/references and reload"""
         logger.info("Reloading configuration...")
+
+        def _iter_all_wings(app):
+            for entry in app.wings.values():
+                if isinstance(entry, list):
+                    yield from entry
+                elif entry is not None:
+                    yield entry
+
+        for wing in list(_iter_all_wings(self)):
+            if hasattr(wing, "kill"):
+                wing.kill()
 
         for pinion in self.pinions.values():
             logger.debug("Attempting to stop pinion: {pinion.name}")
@@ -75,6 +115,7 @@ class CorvusApp(Adw.Application):
 
         if self.loader:
             self.loader.load_all()
+        self.do_activate()
 
     def get_pinion(self, name: str):
         """Safe accessor for Feathers/Wings to connect to Pinion."""
@@ -83,42 +124,75 @@ class CorvusApp(Adw.Application):
     def get_wings_summary(self) -> list[dict]:
         """Returns summary info for all registered wings."""
         summary = []
-        for name, wing in self.wings.items():
+        for name in self.wings:
+            instances = self._get_wing_list(name)
+            if not instances:
+                continue
+            primary = instances[0]
+            visible_count = sum(
+                1 for w in instances if getattr(w, "is_visible", lambda: False)()
+            )
             summary.append({
                 "name": name,
-                "visible": getattr(wing, "is_visible", lambda: False)(),
-                "filepath": getattr(wing, "__filepath__", "Unknown"),
+                "visible": visible_count > 0,
+                "visible_count": visible_count,
+                "monitor_count": len(instances),
+                "filepath": _get_wing_filepath(primary),
             })
         return summary
 
     def get_wing_details(self, name: str) -> dict | None:
         """Returns detailed information for a single Wing."""
-        wing = self.wings.get(name)
-        if not wing:
+        instances = self._get_wing_list(name)
+        if not instances:
             logger.debug(f"No Wing found with name {name}")
             return None
 
+        primary = instances[0]
+
         anchors = []
-        if hasattr(wing, "config") and hasattr(wing.config, "anchors"):
-            anchors = wing.config.anchors
+        if hasattr(primary, "config") and hasattr(primary.config, "anchors"):
+            anchors = primary.config.anchors
+        elif hasattr(primary, "anchor"):
+            anchors = primary.anchor
+
+        monitors_spec = "Not Specified - default all"
+        if hasattr(primary, "config") and hasattr (primary.config, "monitors"):
+            monitors_spec = primary.config.monitors
 
         feathers = [
             getattr(f, "name", f.__class__.__name__)
-            for f in getattr(wing, "feathers", [])
+            for f in getattr(primary, "feathers", [])
         ]
+        # Track all pinions across instances
+        pinion_objs = set()
+        for w in instances:
+            if hasattr(w, "get_all_pinions"):
+                pinion_objs.update(w.get_all_pinions())
+            else:
+                pinion_objs.update(getattr(w, "pinions", []))
+
         pinions = [
             getattr(p, "name", p.__class__.__name__)
-            for p in wing.get_all_pinions()
+            for p in pinion_objs
         ]
-        actions = wing.list_actions() if hasattr(wing, "list_actions") else {}
+        # Old. Track only pinion names, not all instances
+        #pinions = [
+        #    getattr(p, "name", p.__class__.__name__)
+        #    for p in primary.get_all_pinions()
+        #]
+
+        actions = primary.list_actions() if hasattr(primary, "list_actions") else {}
 
         return {
             "name": name,
-            "filepath": getattr(wing, "__filepath__", "Unknown"),
-            "preload": getattr(wing, "preload", True),
-            "autostart": getattr(wing, "autostart", False),
-            "layer": getattr(wing, "layer", "top"),
+            "filepath": _get_wing_filepath(primary),
+            "preload": getattr(primary, "preload", True),
+            "autostart": getattr(primary, "autostart", False),
+            "layer": getattr(primary, "layer", "top"),
             "anchor": anchors,
+            "monitors": monitors_spec,
+            "instance_count": len(instances),
             "feathers": feathers,
             "pinions": pinions,
             "actions": actions,
@@ -192,30 +266,30 @@ class CorvusApp(Adw.Application):
         toggle_action.connect("activate", self._on_wing_toggle)
         self.add_action(toggle_action)
 
+    # TODO will need refactor for new wing structure
     def _on_wing_show(self, action, parameter):
         name = parameter.get_string()
-        wing = self.wings.get(name)
-        if wing:
-            logger.debug(f"Found Wing to show: {wing}")
-            wing.show_wing()
+        found = self._for_each_wing_instance(name, lambda w: w.show_wing())
+        if found:
+            logger.debug(f"Showed Wing '{name}'")
         else:
             logger.debug(f"Found no Wing with name {name}")
 
+    # TODO will need refactor for new wing structure
     def _on_wing_hide(self, action, parameter):
         name = parameter.get_string()
-        wing = self.wings.get(name)
-        if wing:
-            logger.debug(f"Found Wing to hide: {wing}")
-            wing.hide_wing()
+        found = self._for_each_wing_instance(name, lambda w: w.hide_wing())        
+        if found:
+            logger.debug(f"Hid Wing: {name}")
         else:
             logger.debug(f"Found no Wing with name {name}")
 
+    # TODO will need refactor for new wing structure
     def _on_wing_toggle(self, action, parameter):
         name = parameter.get_string()
-        wing = self.wings.get(name)
-        if wing:
-            logger.debug(f"Found Wing to toggle: {wing}")
-            wing.toggle_wing()
+        found = self._for_each_wing_instance(name, lambda w: w.toggle_wing())
+        if found:
+            logger.debug(f"Toggled Wing: {name}")
         else:
             logger.debug(f"Found no Wing with name {name}")
 
@@ -238,7 +312,7 @@ class CorvusApp(Adw.Application):
     </node>
     """
 
-    
+    # TODO will need refactor for new wing structure    
     def _register_dbus_interface(self):
         node_info = Gio.DBusNodeInfo.new_for_xml(self.NODE_INFO_XML)
         interface_info = node_info.lookup_interface("org.corvus.Shell")
@@ -258,10 +332,11 @@ class CorvusApp(Adw.Application):
                 wing = self.wings.get(wing_name)
 
                 result = {"success": False, "message": f"Wing '{wing_name}' not found."}
-                if wing:
+                if instances:
                     try:
-                        res = wing.run_action(action_name)
-                        result = {"success": True, "result": str(res) if res is not None else "OK"}
+                        results = [w.run_action(action_name) for w in instances]
+                        final_res = results[-1] if len(results) == 1 else results
+                        result = {"success": True, "result": str(final_res) if res is not None else "OK"}
                     except Exception as e:
                         result = {"success": False, "message": str(e)}
 

@@ -1,10 +1,11 @@
-from typing import TYPE_CHECKING, List, Set, Optional, Callable, Dict, Union, Any
+from typing import TYPE_CHECKING, List, Set, Optional, Callable, Dict, Any
 import inspect
 from gi.repository import Gtk, Gdk
 from corvus.logger import get_logger
 from corvus.core.pinion import Pinion
 from corvus.core.enums import ORIENTATION_MAP, ALIGN_MAP
 from corvus.core.actions import Action
+from corvus.core.animation import AnimationEngine
 
 if TYPE_CHECKING:
     from corvus.app import CorvusApp
@@ -30,6 +31,7 @@ class Feather(Gtk.Box):
         self.app = app
         self.attached_feathers: List["Feather"] = []
         self.attached_pinions: Set[Pinion] = set()
+        self.animations: Dict[str, Dict[str, Any]] = {}
         self._signal_handlers: Dict[Pinion, List[int]] = {}
         self._actions: Dict[str, Action] = {}
         
@@ -72,7 +74,8 @@ class Feather(Gtk.Box):
             self._theme_providers = []
 
         config_dir = getattr(self.app.loader, "config_dir", None)
-        if not config_dir: raise ValueError("Feather cannot determine config dir.")
+        if not config_dir:
+            raise ValueError("Feather cannot determine config dir.")
         component_file = getattr(self, "__filepath__", None)
 
         resolved_path = self.app.resolve_theme_path(theme_spec, component_file)
@@ -171,6 +174,38 @@ class Feather(Gtk.Box):
         def _on_signal(*_):
             self.run_action(action_name, *action_args)
         widget.connect(signal_name, _on_signal)
+
+    def add_animation(self, name: str, config: Dict[str, Any]):
+        """Registers a named animation configuration."""
+        self.animations[name] = config
+        self.logger.debug(f"Registered animation '{name}'")
+
+    def animate(self, name: str, on_complete: Optional[Callable] = None):
+        """Wrapper around AnimationEngine.animate using a registered animation name."""
+        if name not in self.animations:
+            self.logger.warning(f"Animation '{name}' not found on feather '{self.name}'.")
+            if on_complete:
+                on_complete()
+            return
+        AnimationEngine.animate(self, self.animations[name], on_complete=on_complete)
+
+    def show(self):
+        """Shows the feather, checking for "in" or "on_show" animations first."""
+        anim_key = "in" if "in" in self.animations else ("on_show" if "on_show" in self.animations else None)
+        super().show()
+        if anim_key:
+            self.animate(anim_key)
+
+    def hide(self):
+        """Hides the feather, checking for "out" or "on_hide" animations first."""
+        anim_key = "out" if "out" in self.animations else ("on_hide" if "on_hide" in self.animations else None)
+        if anim_key:
+            def _finish_hide():
+                super(Feather, self).hide()
+            self.animate(anim_key, on_complete=_finish_hide)
+        else:
+            super().hide()
+        
         
 
 

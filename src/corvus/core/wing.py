@@ -1,18 +1,19 @@
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Set, Dict, Optional, Any, Union, Callable
 import gi
-
-gi.require_version("Gtk", "4.0")
-gi.require_version("Gtk4LayerShell", "1.0")
-from gi.repository import Gtk, Gtk4LayerShell, Gdk
+from gi.repository import Gtk, Gtk4LayerShell, Gdk, GLib
 from corvus.logger import get_logger
 from corvus.core.feather import Feather
 from corvus.core.pinion import Pinion
 from corvus.core.enums import ANCHOR_MAP, LAYER_MAP, KEYBOARD_MODE_MAP
 from corvus.core.actions import Action, run_shell_command
+from corvus.core.animation import AnimationEngine
 
 if TYPE_CHECKING:
     from corvus.app import CorvusApp
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
 
 @dataclass
 class WingConfig:
@@ -27,6 +28,9 @@ class WingConfig:
     margin_bottom: int = 0
     margin_left: int = 0
     margin_right: int = 0
+    hide_delay: int = 0 # Time in milliseconds to wait for CSS out transition
+    monitors: Union[str, list[str]] = None
+    monitor_fallback: str = "focused"
 
 class Wing(Gtk.Window):
     """Base class for Wayland layer-shell surface windows."""
@@ -38,14 +42,17 @@ class Wing(Gtk.Window):
 
     config: WingConfig = WingConfig()
 
-    def __init__(self, app: "CorvusApp", namespace: str = "corvus-wing"):
+    def __init__(self, app: "CorvusApp", namespace: str = "corvus-wing", monitor: Optional[Gdk.Monitor] = None):
         super().__init__(application=app)
         self.app = app
         self._is_built: bool = False
+        self.monitor = monitor
 
         self.feathers: List[Feather] = []
         self.pinions: Set[Pinion] = set()
         self.actions: Dict[str, Action] = {}
+        self.animations: Dict[str, Dict[str, Any]] = {}
+        self._hide_timeout_id = None
 
         if not self.name:
             self.name = self.__class__.__name__.lower()
@@ -84,6 +91,9 @@ class Wing(Gtk.Window):
         Gtk4LayerShell.init_for_window(self)
         Gtk4LayerShell.set_namespace(self, namespace)
 
+        if self.monitor:
+            Gtk4LayerShell.set_monitor(self, self.monitor)
+
         if cfg.layer in LAYER_MAP:
             Gtk4LayerShell.set_layer(self, LAYER_MAP[cfg.layer])
         if cfg.keyboard_mode in KEYBOARD_MODE_MAP:
@@ -104,6 +114,38 @@ class Wing(Gtk.Window):
                 Gtk4LayerShell.auto_exclusive_zone_enable(self)
             else:
                 Gtk4LayerShell.set_exclusive_zone(self, cfg.exclusive_zone)
+
+    def kill(self):
+        """Cleanly unmap, detach signals/providers, and destroy this Gtk.Window."""
+        self.logger.info(f"Destroying wing '{self.name}'")
+
+        if getattr(self, "_hide_timeout_id", None):
+            GLib.source_remove(self._hide_timeout_id)
+            self._hide_timeout_id = NOne
+
+        self.set_visible(False)
+
+        for pinion, handler_id in getattr(self, "_pinion_connections", []):
+            try:
+                pinion.disconnect(handler_id)
+            except Exception as e:
+                self.logger.debug(f"Error disconnecting pinion signal: {e}")
+        if hasattr(self, "_pinion_connections"):
+            self._pinion_connections.clear()
+
+        display = Gdk.Display.get_default()
+        if display and hasattr(self, "_theme_providers"):
+            for provider in self._theme_providers:
+                try:
+                    Gtk.StyleContext.remove_provider_for_display(display, provider)
+                except Exception as e:
+                    self.logger.debug(f"Error removing CSS provider: {e}")
+            self._theme_providers.clear()
+
+        if self.get_application():
+            self.get_application().remove_window(self)
+
+        self.destroy()
             
     def ensure_built(self):
         """Build UI contents if not already built."""
@@ -116,6 +158,8 @@ class Wing(Gtk.Window):
         """Override this method in user Wing classes to assemble UI layout."""
         pass
 
+    # TODO: this will duplicate css providers across multiple wing instances
+    #       find a way to dedup/apply one provider to all isntances?
     def load_theme(self, theme_spec: str):
         """Load a scoped CSS theme for this component."""
         if not hasattr(self, "_theme_providers"):
@@ -148,12 +192,33 @@ class Wing(Gtk.Window):
         """Displays wing surface. Ensure construction first."""
         self.ensure_built()
         self.logger.info("Showing wing")
+        self.add_css_class("hiding")
         self.present()
+
+        def _start_entrance():
+            self.remove_css_class("hiding")
+            return False
+
+        # anim_key = "in" if "in" in self.animations else ("on_show" if "on_show" in self.animations else None)
+        # if anim_key:
+        #     self.logger.debug("Animating 'in' transition")
+        #     self.animate(anim_key)
+
+        GLib.timeout_add(50, _start_entrance)
 
     def hide_wing(self):
         """Hides wing surface without destroying the window state."""
         self.logger.info("Hiding wing")
-        self.set_visible(False)
+        self.add_css_class("hiding")
+        delay = self.config.hide_delay
+        if delay > 0:
+            def _finish_hide():
+                self.remove_css_class("hiding")
+                self.set_visible(False)
+                return False
+            self._hide_timeout_id = GLib.timeout_add(delay, _finish_hide)
+        else:
+            self.set_visible(False)
 
     def toggle_wing(self):
         """Toggles wing visibility."""
@@ -227,6 +292,30 @@ class Wing(Gtk.Window):
             raise KeyError(f"Wing '{self.name}' has no action '{action_name}'. Available: {self.list_actions()}'")
         self.logger.info(f"Executing wing action '{action_name}'")
         return self.actions[action_name].execute(*args, **kwargs)
+
+    def add_animation(self, name: str, config: Dict[str, Any]):
+        """Registers a named animation configuration on the Wing."""
+        self.animations[name] = config
+        self.logger.debug(f"Registered wing animation: '{name}'")
+
+    def animate(self, name: str, on_complete: Optional[Callable] = None):
+        """Wrapper around AnimationEngine.animate for wings."""
+        if name not in self.animations:
+            self.logger.warning(f"Animation '{name}' not found on wing '{self.name}'.")
+            if on_complete:
+                on_complete()
+            return
+        
+        anim_config = self.animations[name]
+        prop = anim_config["property"]
+
+        if prop.startswith("margin-") and self.config.exclusive:
+            raise ValueError(
+                f"Cannot animate margins on exclusive wing '{self.name}' "
+                "Use opacity or a non-exclusive wing."
+            )
+
+        AnimationEngine.animate(self, self.animations[name], on_complete=on_complete)
     
 
 
