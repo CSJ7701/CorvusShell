@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "corvusshell"
-version = "0.1.0"
+version = "0.2.0"
 description = "Desktop shell build with GTK4, layer-shell, and python."
 readme = "README.md"
 requires-python = ">=3.12"
