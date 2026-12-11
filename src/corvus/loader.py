@@ -82,7 +82,7 @@ class ComponentLoader:
         # Focused
         if criterion == "focused":
             app = getattr(self, "app", None)
-            if app and hasatr(app, "get_windows"):
+            if app and hasattr(app, "get_windows"):
                 for win in app.get_windows():
                     if win.is_visible() and (win.is_active() or hasattr(win, "has_toplevel_focus") and win.has_toplevel_focus()):
                         surface = win.get_surface()
