@@ -159,7 +159,7 @@ class Feather(Gtk.Box):
         self._actions[name] = Action(name=name, callback=callback, doc=doc)
         self.logger.debug(f"Registered feather action '{name}'")
 
-    def list_action(self) -> List[str]:
+    def list_actions(self) -> List[str]:
         return list(self._actions.keys())
 
     def run_action(self, action_name: str, *args, **kwargs) -> Any:
