@@ -81,8 +81,17 @@ class ComponentLoader:
 
         # Focused
         if criterion == "focused":
-            primary = display.get_primary_monitor() or (all_monitors[0] if all_monitors else None)
-            return [primary] if primary else []
+            app = getattr(self, "app", None)
+            if app and hasatr(app, "get_windows"):
+                for win in app.get_windows():
+                    if win.is_visible() and (win.is_active() or hasattr(win, "has_toplevel_focus") and win.has_toplevel_focus()):
+                        surface = win.get_surface()
+                        if surface:
+                            mon = display.get_monitor_at_surface(surface)
+                            if mon:
+                                return [mon]
+            fallback_mon = all_monitors[0] if all_monitors else None
+            return [fallback_mon] if fallback_mon else []
 
         # Specific list - e.g. ["DP-1", "HDMI-1"]
         if isinstance(criterion, list):
