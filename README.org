@@ -1,0 +1,265 @@
+#+TITLE: Corvus Shell
+
+Corvus Shell is a modular Wayland desktop shell built with Python, GTK4, and gtk4-layer-shell. It separates background data streams (*Pinions*), reusable UI widgets (*Feathers*), and top-level layer-shell windows (*Wings*) into an extensible, hot-reloadable configuration system.
+
+* Installation
+
+** Prerequisites
+- Wayland compositor supporting =wlr-layer-shell= (e.g., Hyprland, Sway, River)
+- Python 3.11+
+- GTK4, Libadwaita, =gtk4-layer-shell=, and GObject Introspection (=PyGObject=)
+- =click= and =watchdog= Python packages
+
+** Building with GNU Guix
+Corvus Shell includes a =guix.scm= package definition using =pyproject-build-system=, which automatically wraps the =corvus= and =corvid= binaries with =LD_PRELOAD= pointing to =libgtk4-layer-shell.so=.
+
+To build and run directly from the repository:
+#+begin_src fish
+set -l out (guix build -f guix.scm); and "$out/bin/corvus"
+#+end_src
+
+To enter a development environment (or use =direnv= with the included =.envrc=):
+#+begin_src sh
+guix shell -D -f guix.scm
+#+end_src
+
+** Standard Python Installation
+If installing outside of Guix, ensure =libgtk4-layer-shell.so= is preloaded before launching =corvus=:
+#+begin_src sh
+pip install .
+LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so corvus
+#+end_src
+
+* Commands
+
+Corvus Shell is split into two executables: =corvus= (the background daemon) and =corvid= (the CLI controller communicating over D-Bus via =org.corvus.Shell=).
+
+** =corvus= (Daemon)
+Starts the GTK4 application daemon, initializes all Pinions, loads Feathers and Wings from =~/.config/corvus-shell=, and listens for IPC commands.
+#+begin_src sh
+corvus
+#+end_src
+
+** =corvid= (CLI Client)
+Used to inspect and control the running =corvus= daemon from your terminal or compositor keybindings.
+
+| Command                            | Description                                                                                  |
+| ---                                | ---                                                                                          |
+| =corvid list=                        | List all registered Wings, their visibility status (=visible=/=hidden=), and file paths.       |
+| =corvid reload=                      | Reload user Python modules and CSS styles without restarting the daemon.                     |
+| =corvid wing show <name>=            | Map and display the specified Wing.                                                          |
+| =corvid wing hide <name>=            | Hide/unmap the specified Wing.                                                               |
+| =corvid wing toggle <name>=          | Toggle visibility of the specified Wing.                                                     |
+| =corvid wing info <name>=            | Display detailed metadata for a Wing (file path, layer, anchors, attached Feathers/Pinions). |
+| =corvid wing action <name> <action>= | Trigger a registered public action on the specified Wing.                                    |
+
+* Configuration Directory
+
+User configurations live in =~/.config/corvus-shell/=. On startup (and on =corvid reload=), the daemon dynamically discovers Python modules placed inside three required top-level subdirectories:
+
+#+begin_src text
+~/.config/corvus-shell/
+├── pinions/     # Background data & event streams (loaded first)
+├── feathers/    # Reusable UI widgets (loaded second)
+├── wings/       # Top-level layer-shell windows (loaded last)
+└── themes/      # Global user stylesheets (optional)
+#+end_src
+
+Files must reside under =pinions/=, =feathers/=, or =wings/= so the loader knows how to instantiate them, though you may organize them into arbitrary nested subdirectories beneath those folders.
+
+** Importing User Modules (=corvus_user=)
+All modules inside =~/.config/corvus-shell/= are mounted into an isolated =corvus_user= namespace. You can import your own components across files using =corvus_user= followed by the relative module path:
+
+#+begin_src python
+# Imports ~/.config/corvus-shell/pinions/system/clock.py
+from corvus_user.pinions.system.clock import ClockPinion
+
+# Imports ~/.config/corvus-shell/feathers/widgets/clock.py
+from corvus_user.feathers.widgets.clock import ClockFeather
+#+end_src
+
+** Pinion
+A *Pinion* is a background service that polls data or listens to system events (D-Bus, timers, sockets) and emits GObject signals. Pinions start automatically when =corvus= launches and do not expose UI elements or executable CLI actions.
+
+*** Structure & Setup
+Subclass =Pinion= (from =corvus.core.pinion=), define a unique =name=, declare GObject signals via =__gsignals__=, and emit updates using =self.emit()=.
+
+#+begin_src python
+from gi.repository import GLib, GObject
+from corvus.core.pinion import Pinion
+
+class ClockPinion(Pinion):
+    name = "clock"
+
+    __gsignals__ = {
+        "time-tick": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+    }
+
+    def __init__(self):
+        super().__init__()
+        GLib.timeout_add_seconds(1, self._tick)
+
+    def _tick(self):
+        now = GLib.DateTime.new_now_local().format("%H:%M:%S")
+        self.emit("time-tick", now)
+        return True
+#+end_src
+
+** Feather
+A *Feather* is a modular UI component built with standard GTK4 widgets. Feathers subscribe to Pinion signals for data updates and can define internal actions bound to widget interactions (such as button clicks).
+
+*** Requirements & Structure
+Every Feather *must*:
+1. Subclass =Feather= (from =corvus.core.feather=).
+2. Define a unique =name= attribute (used for inspection and CSS targeting).
+3. Construct its widget hierarchy using standard GTK4 containers and widgets.
+
+*** Custom Accessors & Helpers
+- =self.get_pinion(pinion_name: str)=: Returns a pinion object. You do not need to (and should not) import the module the pinion is defined within - this will cause duplicate instances. Simply reference the pinion by name.
+- =self.attach_pinion(pinion, signal_name, callback)=: Subscribes to a Pinion's GObject signal while registering the dependency for =corvid wing info= inspection. The =pinion= object is returned by =get_pinion=.
+- =@action= / =self.run_action(name)= / =self.list_actions()=: Registers and invokes internal Feather actions. The =@action= decorator must be imported with =from corvus.core.actions import action=.
+- =self.bind_action_to_widget(widget: Gtk widget, signal_name: str, action_name: str)=: Binds a registered Feather action directly to a GTK widget signal (e.g., ="clicked"=).
+- =run_shell_command(cmd: str)=: Imported from =corvus.core.actions=. Simple wrapper for subprocess.run, where =shell=True=, =capture_output=True=, and =text=True=. Returns =res.stdout.strip()=.
+
+** Wing
+A *Wing* is a top-level Wayland layer-shell surface (such as a status bar, application launcher, or notification center). While the internal layout is standard GTK4, the window surface properties are driven by =WingConfig=.
+
+*** =WingConfig= Structure
+Pass or attach a =WingConfig= dataclass instance to configure layer-shell behavior:
+
+| Field             | Type          | Default                  | Description                                                           |
+| ---               | ---           | ---                      | ---                                                                   |
+| =anchors=           | =list[str]=     | =["top", "left", "right"]= | Screen edges to anchor to (=top=, =bottom=, =left=, =right=).                 |
+| =layer=             | =str=           | ="top"=                    | Layer-shell layer (=background=, =bottom=, =top=, =overlay=).                 |
+| =keyboard_mode=     | =str=           | ="none"=                   | Keyboard interactivity (=none=, =exclusive=, =on_demand=).                  |
+| =exclusive=         | =bool=          | =True=                     | Whether the surface reserves screen space.                            |
+| =exclusive_zone=    | =int=           | =-1=                       | Explicit exclusive zone in pixels (=-1= for automatic).                 |
+| =width= / =height=    | =Optional[int]= | =None=                     | Fixed dimensions in pixels (=None= lets GTK size naturally).            |
+| =margin_top= (etc.) | =int=           | =0=                        | Outer margins (=margin_top=, =margin_bottom=, =margin_left=, =margin_right=). |
+| =hide_delay=        | =int=           | =0=                        | Delay in ms before unmapping (allows CSS out-transitions).            |
+| =monitors=          | =str=           | =list[str]=None=           | Target monitor connector name(s) for multi-monitor rendering.         |
+| =monitor_fallback=  | =str=           | ="focused"=                | Fallback monitor selection when target monitors are unavailable.      |
+
+*** Custom Accessors & Lifecycle
+- =self.attach_feather(feather, slot=...)=: Attaches a Feather to the Wing layout and registers it in the Wing's component tree.
+- =@wing_action= / =self.run_action(name)= / =self.list_actions()=: Exposes public actions callable from the CLI via =corvid wing action <wing> <action>=.
+- =self.show()= / =self.hide()= / =self.toggle()=: Controls layer-shell visibility and honors =hide_delay=.
+- =self.get_all_pinions()= / =self.inspect_tree()=: Traverses attached Feathers and Pinions for runtime inspection.
+
+* Theming
+
+Corvus Shell uses standard GTK4 CSS and supports three ways to style your components:
+
+1. *Global Themes Directory (=~/.config/corvus-shell/themes/=)*:
+   Place =.css= files in =~/.config/corvus-shell/themes/=. These stylesheets are loaded globally into the GTK display =CssProvider= on startup and automatically reloaded when running =corvid reload=. They can be accessed with =self.load_theme(theme_file_name: str)= for wings or feathers.
+2. *Adjacent CSS Files*:
+   Place a =.css= file alongside a specific Wing or Feather module (e.g., =wings/bar.py= and =wings/bar.css=) and load it via a local =Gtk.CssProvider= within the component to keep module styles self-contained. They can be accessed with =self.load_theme(theme_relative_path: str)=.
+3. *Inline Python CSS*:
+   Define CSS strings directly inside your Python file and load them via =Gtk.CssProvider.load_from_string()= for self-contained single-file widgets or dynamic theme generation.
+
+* Example: Status Bar with Clock
+
+Below is a minimal setup consisting of a =ClockPinion=, a =ClockFeather=, a =BarWing=, and basic styling.
+
+** 1. Pinion (=~/.config/corvus-shell/pinions/clock.py=)
+#+begin_src python
+from gi.repository import GLib, GObject
+from corvus.core.pinion import Pinion
+
+class ClockPinion(Pinion):
+    name = "clock_pinion"
+
+    __gsignals__ = {
+        "time-tick": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+    }
+
+    def __init__(self):
+        super().__init__()
+        self._tick()
+        GLib.timeout_add_seconds(1, self._tick)
+
+    def _tick(self):
+        current_time = GLib.DateTime.new_now_local().format("%a %b %d  %H:%M")
+        self.emit("time-tick", current_time)
+        return True
+#+end_src
+
+** 2. Feather (=~/.config/corvus-shell/feathers/clock.py=)
+#+begin_src python
+  from gi.repository import Gtk
+  from corvus.core.feather import Feather
+
+  class ClockFeather(Feather):
+      name = "clock_feather"
+
+      def __init__(self, app):
+          super().__init__(app, orientation="horizontal", label="loading...", expand=False)
+
+          self.label = Gtk.Label(label="--:--")
+          self.append(self.label)
+          self.clock_pinion = self.get_pinion("clock_pinion")
+
+          self.attach_pinion(self.clock_pinion, "time-tick", self._on_time_tick)
+
+      def _on_time_tick(self, pinion, formatted_time: str):
+          self.label.set_text(formatted_time)
+#+end_src
+
+** 3. Wing (=~/.config/corvus-shell/wings/bar.py=)
+#+begin_src python
+  from corvus.core.wing import Wing, WingConfig
+  from corvus.core.actions import action
+  from corvus_user.feathers.clock import ClockFeather
+
+  class BarWing(Wing):
+      name = "bar"
+      preload=False # Designates whether the daemon should preload this widget. Useful for larger widgets that you anticipate using often.
+      autostart=False # Designates whether the daemon should display this widget on start.
+      
+      config = WingConfig(
+          anchors=["top", "left", "right"],
+          layer="top",
+          exclusive=True,
+          height=32,
+      )
+
+      def build_ui(self):
+          clock = ClockFeather(self.app)
+          # Loading an adjacent css file
+          clock_widget.load_theme("./style.css")
+          # Loading a theme from the themes dir
+          self.load_theme("bar")
+          
+          self.attach_feather(clock, slot="end")
+
+          # Corvus shell does include some lightweight tools for animating GTK properties
+          # This is, in general, less flexible or useful then css animations though, and will likely be deprecated.
+          # I recommend using css for any animations you wish to implement.
+          # If you want to try the implemented code out though, see src/corvus/core/animation.py
+
+     @action("reload_theme")     
+     def reload_them(self):
+         print("Theme reloaded!")
+#+end_src
+
+** 4. Theme (=~/.config/corvus-shell/themes/style.css=)
+Wings and feathers automatically add a css class to themselves.
+You can access these with by prepending their name with "wing" or "feather", and replacing any "_" characters with "-".
+For example, a feather named "clock" would have a css class of "feather-clock", and a wing named "status_bar" would have a css class of "wing-status-bar".
+All wings have the class "wing" and feathers have "feather". All standard GTK classes are also available.
+
+If you define a "default.css" theme in the themes dir, this will be loaded for all elements at load time.
+#+begin_src css
+.wing-status-bar {
+    background-color: #1e1e2e;
+    color: #cdd6f4;
+    padding: 0 12px;
+    font-family: monospace;
+    font-size: 13px;
+}
+
+.feather-clock {
+    font-weight: bold;
+    color: #89b4fa;
+}
+#+end_src
