@@ -24,6 +24,7 @@ class Feather(Gtk.Box):
                  expand: bool = False,
                  halign: Optional[str] = None,
                  valign: Optional[str] = None,
+                 name: Optional[str] = None,
                  ):
         gtk_orientation = ORIENTATION_MAP.get(orientation, Gtk.Orientation.HORIZONTAL)
         super().__init__(orientation=gtk_orientation, spacing=spacing)
@@ -34,9 +35,12 @@ class Feather(Gtk.Box):
         self.animations: Dict[str, Dict[str, Any]] = {}
         self._signal_handlers: Dict[Pinion, List[int]] = {}
         self._actions: Dict[str, Action] = {}
-        
+
         if not self.name:
-            self.name = self.__class__.__name__.lower()
+            if name is not None:
+                self.name = name
+            else:
+                self.name = self.__class__.__name__.lower()
         self.logger = get_logger(f"feather.{self.name}")
         
         self.__filepath__ = inspect.getfile(type(self))

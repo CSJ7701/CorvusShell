@@ -1,7 +1,11 @@
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Set, Dict, Optional, Any, Union, Callable
+
 import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gtk, Gtk4LayerShell, Gdk, GLib
+
 from corvus.logger import get_logger
 from corvus.core.feather import Feather
 from corvus.core.pinion import Pinion
@@ -11,9 +15,6 @@ from corvus.core.animation import AnimationEngine
 
 if TYPE_CHECKING:
     from corvus.app import CorvusApp
-
-gi.require_version("Gtk", "4.0")
-gi.require_version("Gtk4LayerShell", "1.0")
 
 @dataclass
 class WingConfig:
