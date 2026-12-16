@@ -30,6 +30,13 @@ def _get_wing_filepath(wing) -> str:
 class CorvusApp(Adw.Application):
     """Core Corvus Shell daemon process."""
 
+    supported_compositors: dict[str, str] = {
+        "hyprland": "hyprctl activeworkspace -j",
+        "sway": "swaymsg -t get_outputs -r",
+        "niri": "niri msg -j focused-output",
+        "mango": "mmsg get last_open_surface",
+    }
+
     def __init__(self, application_id: str = "org.corvus.Shell", log_level: str = "INFO"):
         super().__init__(
             application_id = application_id,
@@ -349,6 +356,29 @@ class CorvusApp(Adw.Application):
             handle_method_call,
             None,
             None)
+
+    def detect_compositor(self) -> str | None:
+        """Identify the active compositorf rom environment/registry."""
+        # Prefer an explicit override if configured on app/env instance
+        explicit = getattr(self, "compositor", None)
+        if explicit:
+            return str(explicit).lower()
+
+        import os
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            return "hyprland"
+        if os.environ.get("SWAYSOCK"):
+            return "sway"
+        if os.environ.get("NIRI_SOCKET"):
+            return "niri"
+        if os.environ.get("MANGO_INSTANCE_SIGNATURE"):
+            return "mango"
+
+        desktop = (os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
+        for name in self.supported_compositors:
+            if name in desktop:
+                return name
+        return None
 
 def build_parser() -> argparse.ArgumentParser:
     """Construct CLI argument parser for corvus daemon."""

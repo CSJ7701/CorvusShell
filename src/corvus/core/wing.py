@@ -189,11 +189,25 @@ class Wing(Gtk.Window):
         self._theme_providers.append(provider)
         self.logger.info(f"Loaded theme from {resolved_path}")
 
+    def apply_focused_monitor(self):
+        fn = getattr(self, "focused_monitor_fn", None)
+        if not callable(fn):
+            return
+        monitors = fn()
+        if not monitors:
+            return
+        target = monitors[0]
+        self.monitor = target
+        if Gtk4LayerShell.is_supported() and Gtk4LayerShell.is_layer_window(self):
+            if not self.get_visible():
+                Gtk4LayerShell.set_monitor(self, target)
+
     def show_wing(self):
         """Displays wing surface. Ensure construction first."""
         self.ensure_built()
         self.logger.info("Showing wing")
         self.add_css_class("hiding")
+        self.apply_focused_monitor()
         self.present()
 
         def _start_entrance():
